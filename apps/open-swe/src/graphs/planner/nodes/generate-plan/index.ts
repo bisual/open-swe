@@ -31,6 +31,14 @@ import { filterMessagesWithoutContent } from "../../../../utils/message/content.
 import { getModelManager } from "../../../../utils/llms/model-manager.js";
 import { trackCachePerformance } from "../../../../utils/caching.js";
 import { isLocalMode } from "@openswe/shared/open-swe/local-mode";
+import { laravelApiClient } from "../../../../adapters/laravel-api-client.js";
+import { createLogger, LogLevel } from "../../../../utils/logger.js";
+
+const logger = createLogger(LogLevel.INFO, "GeneratePlan");
+import { laravelApiClient } from "../../../../adapters/laravel-api-client.js";
+import { createLogger, LogLevel } from "../../../../utils/logger.js";
+
+const logger = createLogger(LogLevel.INFO, "GeneratePlan");
 
 function formatSystemPrompt(
   state: PlannerGraphState,
@@ -144,6 +152,64 @@ export async function generatePlan(
   const proposedPlanArgs = toolCall.args as z.infer<
     typeof sessionPlanTool.schema
   >;
+
+  // Helper function to detect if a plan step needs design
+  const detectNeedsDesign = (planItem: string[]): boolean => {
+    const designKeywords = [
+      'design',
+      'ui',
+      'ux',
+      'interface',
+      'mockup',
+      'wireframe',
+      'prototype',
+      'visual',
+      'layout',
+      'diseño',
+      'interfaz',
+      'mockup',
+      'wireframe',
+      'prototipo',
+      'visual',
+    ];
+    const planText = planItem.join(" ").toLowerCase();
+    return designKeywords.some(keyword => planText.includes(keyword));
+  };
+
+  // Send plan to Laravel if laravel_execution_id is available
+  const laravelExecutionId = config.configurable?.laravel_execution_id;
+  if (laravelExecutionId && typeof laravelExecutionId === "string") {
+    try {
+      const planSteps = proposedPlanArgs.plan.map((planItem, index) => ({
+        title: planItem[0] || `Step ${index + 1}`,
+        description: planItem.join("\n"),
+        order: index + 1,
+        needs_design: detectNeedsDesign(planItem),
+      }));
+
+      // Get existing plan version or start at 1
+      const existingVersion = state.proposedPlan?.length ? 1 : 1; // Simplified - should track version properly
+
+      await laravelApiClient.sendPlan(parseInt(laravelExecutionId, 10), {
+        plan_data: {
+          steps: planSteps,
+        },
+        plan_markdown: proposedPlanArgs.plan
+          .map((item, idx) => `${idx + 1}. ${item.join("\n")}`)
+          .join("\n\n"),
+        version: existingVersion,
+        constraints: state.customRules ? { custom_rules: state.customRules } : undefined,
+      });
+
+      logger.info("Plan sent to Laravel", {
+        laravelExecutionId,
+        stepsCount: planSteps.length,
+      });
+    } catch (error) {
+      logger.error("Failed to send plan to Laravel", { error });
+      // Don't fail the plan generation if Laravel notification fails
+    }
+  }
 
   const toolResponse = new ToolMessage({
     id: `${DO_NOT_RENDER_ID_PREFIX}${uuidv4()}`,

@@ -46,6 +46,7 @@ import {
 import { getRepoAbsolutePath } from "@openswe/shared/git";
 import { GITHUB_USER_LOGIN_HEADER } from "@openswe/shared/constants";
 import { shouldCreateIssue } from "../../../utils/should-create-issue.js";
+import { sendLaravelEvent } from "../../../utils/laravel-events.js";
 
 const logger = createLogger(LogLevel.INFO, "Open PR");
 
@@ -240,6 +241,15 @@ export async function openPullRequest(
   if (pullRequest) {
     // Delete the sandbox.
     sandboxDeleted = await deleteSandbox(sandboxSessionId);
+
+    // Send PR created event to Laravel
+    await sendLaravelEvent(config, "pr_created", {
+      pr_url: pullRequest.html_url,
+      pr_number: pullRequest.number,
+      branch: branchName,
+      target_branch: state.targetRepository.branch,
+      repository: `${owner}/${repo}`,
+    });
   }
 
   const newMessages = [

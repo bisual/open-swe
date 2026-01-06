@@ -20,6 +20,7 @@ import { trackCachePerformance } from "../../../utils/caching.js";
 import { getModelManager } from "../../../utils/llms/model-manager.js";
 import { isLocalMode } from "@openswe/shared/open-swe/local-mode";
 import { Command, END } from "@langchain/langgraph";
+import { sendLaravelEvent } from "../../../utils/laravel-events.js";
 
 const logger = createLogger(LogLevel.INFO, "GenerateConclusionNode");
 
@@ -78,6 +79,12 @@ Given all of this, please respond with the concise conclusion. Do not include an
     activeTaskId,
     getMessageContentString(response.content),
   );
+
+  // Send completion event to Laravel (before opening PR in sandbox mode)
+  await sendLaravelEvent(config, "task_progress", {
+    progress: 100,
+    message: "Todas las tareas completadas, generando conclusión",
+  });
 
   // Update the github issue to include the new overall task summary (only if not in local mode)
   if (!isLocalMode(config) && state.githubIssueId) {

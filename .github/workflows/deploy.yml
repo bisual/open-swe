@@ -1,0 +1,160 @@
+# Variables:
+# PROD_PRIVATE_KEY: ssh private key to remote server
+
+name: Deploy OpenSWE
+
+on:
+  push:
+    tags:
+      - v*
+    branches:
+      - develop
+
+jobs:
+  build:
+    name: Build and Deploy
+    runs-on: ubuntu-latest
+    outputs:
+      SERVER_FOLDER_NAME: ${{ steps.set-vars.outputs.SERVER_FOLDER_NAME }}
+      ENVIRONMENT: ${{ steps.set-vars.outputs.ENVIRONMENT }}
+
+    steps:
+      - name: Set Variables Based on Environment
+        id: set-vars
+        run: |
+          TAG_NAME="${GITHUB_REF#refs/tags/}"
+          BRANCH_NAME="${GITHUB_REF#refs/heads/}"
+          if [[ "$TAG_NAME" == *-dev ]] || [[ "$BRANCH_NAME" == "develop" ]]; then
+            echo "ENVIRONMENT=staging" >> $GITHUB_OUTPUT
+            echo "SERVER_FOLDER_NAME=/var/www/openswe-staging" >> $GITHUB_OUTPUT
+          else
+            echo "ENVIRONMENT=production" >> $GITHUB_OUTPUT
+            echo "SERVER_FOLDER_NAME=/var/www/openswe-production" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: "yarn"
+
+      - name: Install dependencies
+        run: yarn install --immutable --mode=skip-build
+
+      - name: Build project
+        run: yarn build
+
+      - name: Make remote folders structure
+        uses: appleboy/ssh-action@master
+        with:
+          host: server.bisual.net
+          username: root
+          key: ${{ secrets.PROD_PRIVATE_KEY }}
+          script_stop: true
+          script: |
+            cd ${{ steps.set-vars.outputs.SERVER_FOLDER_NAME }}
+            mkdir -p releases/${{ github.run_id }}
+            mkdir -p shared/storage/logs
+            mkdir -p shared/storage/checkpoints
+
+      - name: Transfer Deploy to Remote Server
+        uses: appleboy/scp-action@master
+        with:
+          host: server.bisual.net
+          username: root
+          key: ${{ secrets.PROD_PRIVATE_KEY }}
+          source: "./"
+          target: "${{ steps.set-vars.outputs.SERVER_FOLDER_NAME }}/releases/${{ github.run_id }}"
+          strip_components: 0
+
+  deploy:
+    needs: [build]
+    name: Deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create release-level symlinks
+        uses: appleboy/ssh-action@master
+        with:
+          host: server.bisual.net
+          username: root
+          key: ${{ secrets.PROD_PRIVATE_KEY }}
+          script_stop: true
+          script: |
+            cd ${{ needs.build.outputs.SERVER_FOLDER_NAME }}
+            # Link shared storage
+            rm -rf ./releases/${{ github.run_id }}/apps/open-swe/storage
+            ln -sfn ../../../../shared/storage ./releases/${{ github.run_id }}/apps/open-swe/storage
+            # Link .env
+            ln -sfn ../../shared/.env ./releases/${{ github.run_id }}/apps/open-swe/.env
+
+      - name: Install production dependencies
+        uses: appleboy/ssh-action@master
+        with:
+          host: server.bisual.net
+          username: root
+          key: ${{ secrets.PROD_PRIVATE_KEY }}
+          script_stop: true
+          script: |
+            cd ${{ needs.build.outputs.SERVER_FOLDER_NAME }}/releases/${{ github.run_id }}
+            yarn install --production --immutable --mode=skip-build
+
+      - name: Setup permissions
+        uses: appleboy/ssh-action@master
+        with:
+          host: server.bisual.net
+          username: root
+          key: ${{ secrets.PROD_PRIVATE_KEY }}
+          script_stop: true
+          script: |
+            cd ${{ needs.build.outputs.SERVER_FOLDER_NAME }}/releases/${{ github.run_id }}
+            chown -R nodejs:nodejs ./ || chown -R www-data:www-data ./
+            chmod -R 755 ./
+            chmod -R 775 shared/storage
+
+      - name: Move current symlink
+        uses: appleboy/ssh-action@master
+        with:
+          host: server.bisual.net
+          username: root
+          key: ${{ secrets.PROD_PRIVATE_KEY }}
+          script_stop: true
+          script: |
+            cd ${{ needs.build.outputs.SERVER_FOLDER_NAME }}
+            ln -sfn releases/${{ github.run_id }} current
+            chown -h nodejs:nodejs current || chown -h www-data:www-data current
+
+      - name: Remove old releases (keep last 3)
+        uses: appleboy/ssh-action@master
+        with:
+          host: server.bisual.net
+          username: root
+          key: ${{ secrets.PROD_PRIVATE_KEY }}
+          script_stop: true
+          script: |
+            cd ${{ needs.build.outputs.SERVER_FOLDER_NAME }}/releases
+            ls -t | tail -n +4 | xargs rm -rf -- || true
+
+      - name: Restart OpenSWE service
+        uses: appleboy/ssh-action@master
+        with:
+          host: server.bisual.net
+          username: root
+          key: ${{ secrets.PROD_PRIVATE_KEY }}
+          script_stop: true
+          script: |
+            # Try PM2 first, then systemd
+            if command -v pm2 &> /dev/null; then
+              cd ${{ needs.build.outputs.SERVER_FOLDER_NAME }}/current
+              pm2 restart openswe-${{ needs.build.outputs.ENVIRONMENT }} || pm2 start apps/open-swe/src/routes/app.ts --name openswe-${{ needs.build.outputs.ENVIRONMENT }}
+            elif systemctl list-units --type=service | grep -q openswe; then
+              systemctl restart openswe-${{ needs.build.outputs.ENVIRONMENT }}.service || systemctl start openswe-${{ needs.build.outputs.ENVIRONMENT }}.service
+            else
+              echo "No service manager found. Please start OpenSWE manually."
+              exit 1
+            fi

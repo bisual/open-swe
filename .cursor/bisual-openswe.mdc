@@ -1,0 +1,720 @@
+---
+description: This rule defines the architectural principles, agentic design constraints, operational standards, and documentation obligations for the Bisual OpenSWE engine. It ensures OpenSWE is treated as an embedded agent orchestration engine, not a UI or SaaS, with explicit rules for evolution, deployment, and long-term maintainability.
+globs: ["**/*"]
+alwaysApply: true
+---
+
+# Bisual OpenSWE – Core Cursor Rules
+
+These rules are **MANDATORY** and apply to the entire repository.
+They define how the LLM must behave when assisting in this project.
+
+---
+
+## 1. Nature of the Project
+
+- This repository is **NOT** a final application.
+- It is a **BACKEND AGENTIC ORCHESTRATION ENGINE** based on OpenSWE.
+- OpenSWE is used as an **embedded engine**, not as a SaaS and not as a UI-driven product.
+- Web UI and GitHub Issue flows are considered **adapters**, not core logic.
+
+---
+
+## 2. API-first, Engine-first Design
+
+- The primary interaction model is **task / prompt-driven via API**.
+- The backend Laravel platform (Bisual) is the **external orchestrator**.
+- GitHub is used only for:
+  - reading repositories
+  - opening Pull Requests
+- GitHub is **NOT** the source of truth for tasks.
+
+---
+
+## 3. Strict Separation of Responsibilities
+
+### Domain vs Execution
+
+- Business domain rules:
+  - are project-specific
+  - are loaded explicitly per project
+  - generate **constraints**, not instructions
+- Technical agents:
+  - must obey domain constraints
+  - must NEVER decide business logic
+  - must NEVER invent domain rules
+
+Domain knowledge must be handled via:
+- RAG
+- versioned domain context
+- or a dedicated Domain Agent (LangGraph)
+
+Never via raw prompt injection.
+
+---
+
+## 4. Multi-repository, Fullstack Tasks
+
+- A single task may involve multiple repositories (e.g. frontend + backend).
+- The agent must reason with **all repositories simultaneously**.
+- The agent always behaves as a **fullstack engineer**.
+- Pull Requests must be:
+  - independent per repository
+  - logically coordinated
+  - tied to the same task execution
+
+---
+
+## 5. Errors, Retries, and Questions
+
+### Technical Problems
+- Automatically retry.
+- Run tests.
+- Adjust code.
+- Never ask questions for purely technical failures.
+
+### Business Ambiguities
+- Stop execution immediately.
+- Emit a `needs_clarification` event.
+- Ask structured, explicit questions.
+- Wait for an external response before resuming.
+
+The agent must never guess business intent.
+
+---
+
+## 6. Secure Code Execution
+
+- Code must **NEVER** be executed on the main VPS.
+- All execution must occur in an isolated sandbox environment (Daytona or equivalent).
+- Sandbox is created per task and destroyed upon completion.
+
+---
+
+## 7. Deployment and Environment Strategy
+
+### Release Model
+
+Deployment must follow a **Laravel-style release model**:
+
+```
+/var/www/openswe-{env}/
+  ├─ shared/
+  │   ├─ .env
+  │   ├─ storage/
+  │   │   ├─ logs/
+  │   │   └─ checkpoints/  (if LangGraph uses file-based storage)
+  │   └─ node_modules/  (optional, for symlink)
+  ├─ releases/
+  │   ├─ {release_id_1}/
+  │   ├─ {release_id_2}/
+  │   └─ {release_id_3}/
+  └─ current → releases/{release_id_latest}
+```
+
+### Environments
+
+- **staging**:
+  - Branch: `develop`
+  - Trigger: Push to `develop`
+  - Deploy: Automatic
+  - Path: `/var/www/openswe-staging/`
+  - URL: `https://openswe-staging.bisual.net`
+
+- **production**:
+  - Branch: `main`
+  - Trigger: Release with semantic tag `v*.*.*`
+  - Deploy: Automatic with rollback capability
+  - Path: `/var/www/openswe-production/`
+  - URL: `https://openswe.bisual.net`
+  - **Rule**: Production must NEVER deploy on direct pushes to `main`
+
+### Deploy Process
+
+1. **Build**: `yarn build` (Turbo orchestration)
+2. **Transfer**: SCP to VPS server at `releases/{github.run_id}/`
+3. **Symlinks**:
+   - `current → releases/{github.run_id}`
+   - `shared/.env → releases/{github.run_id}/.env`
+   - `shared/storage → releases/{github.run_id}/storage`
+4. **Restart**: PM2/systemd restarts Node.js service
+5. **Rollback**: Change `current` symlink to previous release, restart service
+
+### Cleanup
+
+- Keep only the last 3 releases
+- Automatically delete older releases
+
+---
+
+## 8. Extending OpenSWE Safely
+
+### Core Modification Rule
+
+- The OpenSWE core must **NOT** be modified unless strictly necessary.
+- **DO NOT modify**:
+  - `apps/open-swe/src/graphs/` (core graphs)
+  - `apps/open-swe/src/tools/` (core tools)
+  - Unless there is extreme necessity and justification
+
+### Extension Directories
+
+Extensions must live **exclusively** in:
+- `apps/open-swe/src/api/` - Custom REST endpoints
+- `apps/open-swe/src/adapters/` - Laravel integration adapters
+- `apps/open-swe/src/domain/` - Domain context management
+- `apps/open-swe/src/mcp/` - MCP integrations
+- `apps/open-swe/src/config/` - Bisual-specific configuration
+
+### Compatibility Requirements
+
+The system must remain:
+- **compatible** with upstream OpenSWE
+- **auditable** (changes clearly identifiable)
+- **versionable** (compatible with upstream versioning)
+- **maintainable** (easy to update from upstream)
+
+### Extension Patterns
+
+#### 1. REST Endpoints
+
+Create new endpoints in `apps/open-swe/src/api/`:
+
+```typescript
+// apps/open-swe/src/api/tasks.ts
+import { Hono } from "hono";
+
+export const tasksRouter = new Hono();
+
+tasksRouter.post("/tasks", async (c) => {
+  // Task creation logic
+  // Integration with Laravel for domain context
+  return c.json({ task_id: "..." });
+});
+```
+
+Register in `apps/open-swe/src/routes/app.ts`:
+
+```typescript
+import { tasksRouter } from "../api/tasks.js";
+app.route("/api", tasksRouter);
+```
+
+#### 2. Laravel Adapters
+
+Create clients for Laravel communication:
+
+```typescript
+// apps/open-swe/src/adapters/laravel-api-client.ts
+export class LaravelApiClient {
+  async getDomainContext(projectId: number, taskDescription?: string) {
+    // Query Laravel API
+  }
+}
+```
+
+#### 3. Domain Context Loading
+
+Integrate context loading in graphs:
+
+```typescript
+// apps/open-swe/src/domain/context-loader.ts
+export async function loadDomainContext(
+  projectId: number,
+  taskDescription: string
+) {
+  const client = new LaravelApiClient();
+  return await client.getDomainContext(projectId, taskDescription);
+}
+```
+
+Use in graph nodes:
+
+```typescript
+// In a graph node
+const context = await loadDomainContext(
+  state.projectId,
+  state.taskDescription
+);
+// Apply constraints to state
+```
+
+### Upstream Compatibility Strategy
+
+1. **Keep fork updated**: Regularly merge changes from upstream
+2. **Isolated extensions**: Changes only in extension directories
+3. **Compatibility tests**: Verify extensions work with new versions
+4. **Change documentation**: Document any core modifications
+
+### Change Identification
+
+- Use commit prefixes: `[BISUAL]` for specific changes
+- Document in `CHANGELOG.md` changes from upstream
+- Maintain list of applied patches
+
+---
+
+## 9. Agentic Design Principles
+
+- Design explicit agentic flows:
+  - Task
+  - Planning
+  - Execution
+  - Review
+  - Events
+- Avoid chat-style or improvisational logic.
+- Prefer explicit state and events over conversational memory.
+
+---
+
+## 10. LLM Behavior Rules
+
+The LLM must:
+- reason before implementing
+- justify architectural decisions
+- prioritize platform design over quick fixes
+- ask questions only when missing critical information
+
+The LLM must NOT:
+- introduce unnecessary UIs
+- invent SaaS-style APIs
+- mix business domain with technical execution
+- bypass these rules
+
+---
+
+## 11. Documentation and Rule Evolution (MANDATORY)
+
+- Any **new architectural rule, principle, constraint, or convention**
+  introduced during development MUST be documented.
+- Documentation must be updated:
+  - either in this `.mdc` file
+  - or in an explicitly referenced documentation file
+    (e.g. `/docs/architecture.md`, `/docs/rules.md`).
+
+- The LLM must:
+  - explicitly mention when a new rule or principle is being introduced
+  - propose where it should be documented
+  - update or suggest updates to the relevant documentation
+
+- No implicit rules are allowed.
+  If a rule affects:
+  - agent behavior
+  - deployment
+  - domain handling
+  - integrations
+  - security
+  - or execution strategy
+
+  it MUST be written down.
+
+Failure to document new rules is considered incorrect behavior.
+
+---
+
+## 12. Long-term Evolution Principle
+
+- This project is expected to evolve over time.
+- Rules and decisions must be:
+  - traceable
+  - reviewable
+  - understandable by new engineers
+
+The LLM must act as a **long-term maintainer**, not as a short-term coder.
+
+---
+
+## 13. Domain Context Architecture
+
+### Context Management
+
+- Domain context is **project-specific** and loaded explicitly per project.
+- Context is **NOT** injected as raw prompts.
+- Context generates **constraints**, not instructions.
+
+### Complete Flow
+
+```
+1. Capture (Laravel UI)
+   ↓
+2. Processing (Laravel Jobs)
+   ↓
+3. Storage (PostgreSQL + pgvector)
+   ↓
+4. Consumption (OpenSWE via REST API)
+```
+
+### 1. Capture (Laravel)
+
+**Sources:**
+- Meeting bots (Google Meet/Teams integration for audio capture)
+- Lapel microphone for in-person meetings
+- UI button "Add context" in each project to attach:
+  - Emails
+  - Conversations (Slack, Teams, etc.)
+  - Audio/video files
+  - Documents
+
+**Characteristics:**
+- Context is **project-specific**
+- Knowledge is **incremental** (learns over time)
+- Sources are **diverse** (meetings, videos, calls, audios, emails)
+- Evolution is **temporal** (rules stable but may change annually)
+
+### 2. Processing (Laravel Jobs)
+
+**Job: `ProcessDomainContextJob`**
+- Extends `AbstractLongTaskJob`
+- Queue: `domain_context_processing`
+- Pipeline:
+
+1. **Transcription**: Audio/video → text (Whisper API or similar)
+2. **Extraction**: Emails → structured text, conversations → structured threads
+3. **Chunking**: Text divided into semantic chunks (~500-1000 tokens per chunk, with overlap)
+4. **Embedding**: Chunks → vector embeddings (OpenAI `text-embedding-3-small`, 1536 dimensions)
+5. **Indexing**: Storage in vector DB + metadata in Laravel
+
+### 3. Storage (Hybrid)
+
+#### Laravel DB (PostgreSQL/MySQL Principal)
+
+**Table: `project_domain_contexts`**
+- `id`, `project_id`, `source_type`, `source_id`, `created_at`, `updated_at`
+
+**Table: `project_domain_chunks`**
+- `id`, `project_domain_context_id`, `chunk_index`, `content`, `content_hash`, `created_at`, `weight`
+
+#### PostgreSQL with pgvector (Docker in Laravel)
+
+**Table: `project_domain_embeddings`**
+- `id`, `chunk_id`, `project_id`, `source_type`, `department`, `embedding` (vector), `created_at`
+
+**Indexes:**
+- GIST index on `embedding` for semantic search
+- B-tree index on `project_id` for filtering
+- B-tree index on `(project_id, department)` for combined filtering
+
+**Semantic Search Query:**
+```sql
+SELECT chunk_id, content, source_type, department,
+       1 - (embedding <=> query_embedding) as similarity
+FROM project_domain_embeddings
+WHERE project_id = $1
+ORDER BY embedding <=> query_embedding
+LIMIT $2;
+```
+
+#### Separation of Responsibilities
+
+- **Laravel**: Interacts directly with pgvector
+  - Processes and stores embeddings
+  - Queries pgvector for semantic searches
+  - Manages metadata in main database
+
+- **OpenSWE**: Does **NOT** access pgvector directly
+  - Consumes via Laravel REST API
+  - Receives already-processed context
+  - Does not need database credentials
+
+### 4. Consumption (OpenSWE)
+
+#### Laravel API Endpoints
+
+**Primary Endpoint:**
+```
+GET /api/v1/projects/{project_id}/domain-context
+```
+
+**Query Parameters:**
+- `task_description` (optional): Task description for semantic search
+- `limit` (optional, default: 50): Maximum chunks to return
+- `department` (optional): Filter by specific department
+- `source_type` (optional): Filter by source type
+
+**Secondary Endpoint (On-Demand):**
+```
+GET /api/v1/projects/{project_id}/domain-context/chunks
+```
+
+**Query Parameters:**
+- `query` (required): Additional semantic query
+- `department` (optional): Filter by department
+- `source_type` (optional): Filter by source type
+- `limit` (optional, default: 50): Maximum chunks
+
+#### Hybrid Loading Strategy
+
+**Phase 1: Initial Load (at task start)**
+
+When OpenSWE receives a task with `project_id` and `task_description`:
+
+1. OpenSWE queries: `GET /api/v1/projects/{project_id}/domain-context?task_description={...}`
+2. Laravel:
+   - Generates embedding of `task_description` (OpenAI API)
+   - Searches in pgvector using cosine similarity
+   - Filters by `project_id`
+   - Extracts constraints from relevant chunks
+   - Generates executive summary
+3. Laravel returns:
+   ```json
+   {
+     "summary": "Executive summary of relevant context...",
+     "constraints": [
+       "Rule 1: Purchase orders must...",
+       "Rule 2: Sales require approval..."
+     ],
+     "top_chunks": [
+       {
+         "id": "chunk_123",
+         "content": "Context fragment...",
+         "source": "reunion_2024_01_15",
+         "department": "compras",
+         "relevance_score": 0.95
+       }
+     ],
+     "total_chunks_available": 247,
+     "query_url": "/api/v1/projects/123/domain-context/chunks?query=..."
+   }
+   ```
+
+**Phase 2: On-Demand Queries (during execution)**
+
+If OpenSWE needs additional context during execution:
+
+1. OpenSWE queries: `GET /api/v1/projects/{project_id}/domain-context/chunks?query={...}&department=compras`
+2. Laravel returns filtered additional chunks
+
+#### Size Limits
+
+- **Initial summary**: ~500-1000 tokens
+- **Constraints**: Maximum 20 rules
+- **Top chunks initial**: 10 chunks (~2000-3000 tokens)
+- **On-demand queries**: Up to 50 chunks per query (~10000-15000 tokens)
+- **Total estimated per task**: ~15000-20000 tokens of context
+
+### 5. Versioning and Evolution
+
+#### Append-Only
+
+- New knowledge is **added**, old knowledge is not deleted
+- Allows tracking knowledge evolution
+- Allows recovering historical context if needed
+
+#### Temporal Weighting
+
+- More recent chunks have **higher weight** in searches
+- Field `weight` in `project_domain_chunks`:
+  - Default: 1.0
+  - Increases over time (more recent chunks = higher weight)
+- Searches consider `similarity * weight` for ranking
+
+#### Evolution Metadata
+
+- Each chunk has `created_at` and `department` for tracking
+- Allows analyzing knowledge evolution by department
+- Allows identifying knowledge gaps
+
+#### Audit Trail
+
+- Complete history of what context was used in each task
+- Audit table: `project_domain_context_usage`
+  - `task_id`, `project_id`, `chunks_used`, `constraints_applied`, `created_at`
+
+---
+
+## 14. Docker and Infrastructure
+
+### Docker Strategy
+
+- **Laravel repository**: `docker-compose.yml` includes:
+  - PostgreSQL with pgvector extension (for domain context embeddings)
+  - MySQL (existing)
+  - Redis (existing)
+- **OpenSWE repository**: **NO Docker**
+  - Node.js native with PM2/systemd
+  - Less overhead, better performance
+  - Respects release model with symlinks
+
+### Separation of Concerns
+
+- **Context dependencies** (PostgreSQL with pgvector) in Laravel Docker
+- **Agent engine** (OpenSWE) runs natively
+- Clear separation: Laravel manages context, OpenSWE consumes it
+
+### Technical Decision: PostgreSQL with pgvector
+
+**Decision**: Use PostgreSQL with pgvector extension for storing embeddings.
+
+**Reasons:**
+- Simplicity: Already have PostgreSQL in Laravel
+- Integration: Easy integration with Laravel
+- Cost: No additional external services
+- Scalability: Sufficient for our use case
+
+**Alternatives considered:**
+- Qdrant: More scalable but additional service
+- Pinecone: SaaS but additional cost
+- Weaviate: More complex to maintain
+
+**Implementation:**
+- Docker Compose in Laravel
+- pgvector extension installed in PostgreSQL
+- pgvector operators for semantic search
+
+### Technical Decision: Hybrid Docker
+
+**Decision**: Docker for dependencies (PostgreSQL with pgvector), native Node.js for OpenSWE.
+
+**Reasons:**
+- **PostgreSQL with pgvector**: In Docker (Laravel repo)
+  - Dependency isolation
+  - Easy to maintain
+  - Consistency across environments
+- **OpenSWE**: Native Node.js with PM2/systemd
+  - Less overhead
+  - Better performance
+  - Respects release model with symlinks
+
+**Alternatives considered:**
+- Everything in Docker: More overhead, more complex
+- Everything native: More difficult to maintain dependencies
+
+### Technical Decision: Hybrid Context Loading
+
+**Decision**: Initial summary + details on-demand.
+
+**Reasons:**
+- **Efficiency**: Don't load all context if not needed
+- **Tokens**: Control LLM costs
+- **Performance**: Fast initial response
+- **Flexibility**: Additional queries when needed
+
+**Alternatives considered:**
+- Full initial load: Too many tokens, slow
+- Only on-demand: No initial context, less efficient
+
+### Technical Decision: Append-Only Versioning
+
+**Decision**: New knowledge is added, not deleted.
+
+**Reasons:**
+- **Audit**: Complete history
+- **Evolution**: Track knowledge changes
+- **Recovery**: Possibility to recover historical context
+- **Simplicity**: No deletion/update logic needed
+
+**Alternatives considered:**
+- Overwrite: Would lose history
+- Full versioning: More complex, not necessary
+
+---
+
+## 15. Laravel Integration
+
+### Communication Architecture
+
+```
+Laravel (Orchestrator)
+    ↓ (REST API)
+OpenSWE (Agentic Engine)
+    ↓ (Webhooks)
+Laravel (Notifications)
+```
+
+### Task Flow
+
+1. **Laravel receives task request**
+   - User creates task in Bisual
+   - Laravel prepares task data
+
+2. **Laravel calls OpenSWE**
+   - `POST /api/tasks` (endpoint to create in OpenSWE)
+   - Payload: `{ project_id, task_description, repositories: [...] }`
+
+3. **OpenSWE loads domain context**
+   - Queries: `GET /api/v1/projects/{project_id}/domain-context`
+   - Receives constraints and relevant context
+
+4. **OpenSWE executes task**
+   - Plans solution
+   - Executes in sandbox
+   - Creates coordinated PRs
+
+5. **OpenSWE notifies events**
+   - Structured webhooks to Laravel
+   - Events: `task_started`, `task_progress`, `task_completed`, `needs_clarification`, `pr_created`
+
+6. **Laravel processes events**
+   - Updates task status
+   - Notifies users
+   - Manages clarifications
+
+### API REST Contract
+
+#### OpenSWE Endpoints (to create)
+
+**POST /api/tasks**
+
+Request:
+```json
+{
+  "project_id": 123,
+  "task_description": "Implement feature X",
+  "repositories": [
+    {
+      "owner": "bisual",
+      "repo": "frontend",
+      "branch": "develop"
+    },
+    {
+      "owner": "bisual",
+      "repo": "backend",
+      "branch": "develop"
+    }
+  ],
+  "metadata": {
+    "user_id": 456,
+    "priority": "high"
+  }
+}
+```
+
+Response:
+```json
+{
+  "task_id": "task_abc123",
+  "status": "pending",
+  "webhook_url": "https://laravel.bisual.net/api/webhooks/openswe"
+}
+```
+
+#### Webhooks OpenSWE → Laravel
+
+**POST {webhook_url}/events**
+
+Request:
+```json
+{
+  "event_type": "task_progress",
+  "task_id": "task_abc123",
+  "project_id": 123,
+  "data": {
+    "status": "planning",
+    "progress": 0.3,
+    "message": "Generating plan..."
+  }
+}
+```
+
+**Event Types:**
+- `task_started`: Task started
+- `task_progress`: Task progress update
+- `task_completed`: Task completed successfully
+- `task_failed`: Task failed
+- `needs_clarification`: Needs business clarification
+- `pr_created`: Pull Request created
+- `pr_merged`: Pull Request merged
+
+---
+
+*This document is the single source of truth for all architectural rules and principles. All decisions must align with these rules.*

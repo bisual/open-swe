@@ -26,6 +26,7 @@ import {
 } from "../../../utils/tokens.js";
 import { z } from "zod";
 import { shouldCreateIssue } from "../../../utils/should-create-issue.js";
+import { sendLaravelEvent } from "../../../utils/laravel-events.js";
 
 const logger = createLogger(LogLevel.INFO, "HandleCompletedTask");
 
@@ -88,6 +89,22 @@ export async function handleCompletedTask(
     currentTask.index,
     summary,
   );
+  
+  // Calculate progress
+  const allTasks = getActivePlanItems(updatedPlanTasks);
+  const completedTasks = allTasks.filter((t) => t.completed);
+  const totalTasks = allTasks.length;
+  const progress = totalTasks > 0 ? Math.round((completedTasks.length / totalTasks) * 100) : 0;
+
+  // Send task progress event to Laravel
+  await sendLaravelEvent(config, "task_progress", {
+    progress,
+    completed_tasks: completedTasks.length,
+    total_tasks: totalTasks,
+    current_task: currentTask?.plan || "unknown",
+    message: `Completada tarea ${completedTasks.length} de ${totalTasks}`,
+  });
+
   // Update the github issue to reflect this task as completed.
   if (!isLocalMode(config) && shouldCreateIssue(config)) {
     await addTaskPlanToIssue(

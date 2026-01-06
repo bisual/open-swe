@@ -53,6 +53,7 @@ import {
   convertMessagesToCacheControlledMessages,
   trackCachePerformance,
 } from "../../../../utils/caching.js";
+import { recordTelemetryAfterAction } from "../../../../utils/telemetry-helper.js";
 import { createMarkTaskCompletedToolFields } from "@openswe/shared/open-swe/tools";
 import {
   BaseMessage,
@@ -297,6 +298,7 @@ export async function generateAction(
   state: GraphState,
   config: GraphConfig,
 ): Promise<GraphUpdate> {
+  const startTime = Date.now();
   const modelManager = getModelManager();
   const modelName = modelManager.getModelNameForTask(
     config,
@@ -382,12 +384,28 @@ export async function generateAction(
     })) || []),
   });
 
+  const tokenData = trackCachePerformance(response, modelName);
+  
+  // Record telemetry asynchronously (don't await to avoid blocking)
+  const projectTaskIds = (config.configurable?.project_task_ids as number[]) || [];
+  recordTelemetryAfterAction(
+    "generate_action",
+    tokenData,
+    modelName,
+    config,
+    startTime,
+    `Generated action for programmer`,
+    projectTaskIds.length > 0 ? projectTaskIds : undefined
+  ).catch((error) => {
+    logger.error("Failed to record telemetry", { error });
+  });
+
   const newMessagesList = [...missingMessages, response];
   return {
     messages: newMessagesList,
     internalMessages: newMessagesList,
     ...(newSandboxSessionId && { sandboxSessionId: newSandboxSessionId }),
     ...(latestTaskPlan && { taskPlan: latestTaskPlan }),
-    tokenData: trackCachePerformance(response, modelName),
+    tokenData,
   };
 }
